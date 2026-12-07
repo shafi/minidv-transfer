@@ -51,3 +51,7 @@ Requires Visual Studio 2019 (or newer) with C++ Desktop Development tools and th
 Outputs:
 - `build\MiniDVTransfer.exe` — Modern Windows desktop application
 - `build\MiniDVTests.exe` — Automated unit & end-to-end verification suite
+
+## License
+
+Licensed under the [MIT License](LICENSE).
