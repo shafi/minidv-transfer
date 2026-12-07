@@ -1,0 +1,31 @@
+# Build outputs
+build/
+out/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.manifest
+
+# IDE / Visual Studio
+.vs/
+*.user
+*.suo
+*.sln.docstates
+
+# Local secrets, tokens & user settings
+client_secret*.json
+gphotos_token.dat
+gphotos_albums.ini
+settings.ini
+
+# Captured media & reports
+*.avi
+*.dv
+*.m2t
+*.mp4
+*_dvrescue.xml
+*_report.json
