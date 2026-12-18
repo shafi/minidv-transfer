@@ -51,6 +51,32 @@ struct CaptureConfig {
     // Analyze & Split existing file
     std::wstring analyzeSourceFile;
 
+    // VHS / Analog USB Capture settings
+    std::wstring vhsTapeName = L"VHS_Tape01";
+    std::wstring vhsManualDate;             // Optional YYYY-MM-DD
+    int vhsOutputFormat = 0;                // 0 = MP4 H.264/AAC, 1 = Lossless YUY2 AVI
+    int vhsVideoStandard = 1;               // 0 = Auto, 1 = NTSC 720x480, 2 = PAL 720x576
+    int vhsInputType = 0;                   // 0 = Composite (RCA), 1 = S-Video
+    int vhsQualityPreset = 1;               // 0 = High 10Mbps, 1 = Standard 6Mbps, 2 = Compact 3.5Mbps
+    int vhsAutoStopMinutes = 0;             // 0 = Manual, 30, 60, 120, 180, 240
+    bool vhsDeinterlace = true;
+    bool vhsOverscanMask = true;            // Masks bottom VHS head-switching static & side borders
+    bool vhsMonitorAudio = true;            // Play VCR audio through PC speakers while monitoring/capturing
+    bool vhsAutoStopBlueScreen = false;
+    bool vhsUploadToGooglePhotos = false;
+    bool vhsAutoSplitScenes = false;        // Auto-split into clips on significant scene change
+    int vhsSceneSensitivity = 1;            // 0 = Low, 1 = Medium, 2 = High
+    int vhsSceneMinSeconds = 10;            // Minimum clip duration before allowing another split
+    int vhsColorRange = 0;                  // 0 = Full 0-255 (USB dongles), 1 = Limited TV 16-235
+    int vhsBrightness = 0;                  // -50 .. +50
+    int vhsContrast = 0;                    // -50 .. +50
+    int vhsSaturation = 0;                  // -50 .. +50
+    int vhsHue = 0;                         // -50 .. +50
+
+    // Embedded MCP Server (Streamable HTTP on loopback for AI preview/calibration)
+    bool enableMcpServer = true;
+    int mcpServerPort = 47394;
+
     // Simulator settings (for testing without physical camcorder)
     bool simulatorPal = false; // false = NTSC, true = PAL
     TapeFormat simulatorFormat = TapeFormat::DV_SP;

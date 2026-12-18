@@ -122,10 +122,14 @@ LRESULT CALLBACK TextPromptWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 } // namespace
 
-MainWindow::MainWindow() = default;
+MainWindow::MainWindow()
+    : vhsController_(controller_.Config()) {}
 
 MainWindow::~MainWindow() {
+    if (mcpServer_) mcpServer_->Stop();
     if (previewBitmap_) { previewBitmap_->Release(); previewBitmap_ = nullptr; }
+    vhsController_.StopRecording();
+    vhsController_.StopMonitor();
     controller_.StopActiveWorkflow();
     controller_.StopMonitor();
 }
@@ -173,6 +177,15 @@ bool MainWindow::Create(HINSTANCE hInst, int nCmdShow) {
     DwmSetWindowAttribute(hwnd_, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
 
     RefreshDeviceList(true);
+
+    mcpServer_ = std::make_unique<McpServer>(
+        controller_,
+        vhsController_,
+        [this]() { return activeTab_; },
+        [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); });
+    if (controller_.Config().enableMcpServer) {
+        mcpServer_->Start(controller_.Config().mcpServerPort);
+    }
 
     ShowWindow(hwnd_, nCmdShow);
     UpdateWindow(hwnd_);
@@ -243,6 +256,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         KillTimer(hwnd_, kUiTimerId);
+        if (mcpServer_) mcpServer_->Stop();
+        vhsController_.StopRecording();
+        vhsController_.StopMonitor();
         controller_.StopActiveWorkflow();
         controller_.StopMonitor();
         PostQuitMessage(0);
@@ -314,6 +330,12 @@ void MainWindow::OnLButtonUp(float x, float y) {
 
     if (showDeviceMenu_ && clickedId.rfind("devitem_", 0) != 0 && clickedId != "btn_device_menu") {
         showDeviceMenu_ = false;
+    }
+    if (showVhsVideoMenu_ && clickedId.rfind("vhsvid_", 0) != 0 && clickedId != "vhs_vid_sel") {
+        showVhsVideoMenu_ = false;
+    }
+    if (showVhsAudioMenu_ && clickedId.rfind("vhsaud_", 0) != 0 && clickedId != "vhs_aud_sel") {
+        showVhsAudioMenu_ = false;
     }
 
     if (action) action();
@@ -557,7 +579,10 @@ void MainWindow::DrawStepperRow(
 
 void MainWindow::SyncPreviewBitmap() {
     PreviewImage img;
-    if (!controller_.CopyLatestPreview(img, previewVersion_)) return;
+    bool got = (activeTab_ == CaptureMode::VhsCapture)
+        ? vhsController_.CopyLatestPreview(img, vhsPreviewVersion_)
+        : controller_.CopyLatestPreview(img, previewVersion_);
+    if (!got) return;
     if (!d2d_.RT() || img.width <= 0 || img.height <= 0) return;
 
     if (!previewBitmap_ || previewBmpW_ != img.width || previewBmpH_ != img.height) {
@@ -591,13 +616,19 @@ void MainWindow::OnPaint() {
     rt->Clear(ThemeColors::BgCanvas);
 
     CaptureStats stats = controller_.GetStatsSnapshot();
+    VhsStats vhsStats = vhsController_.GetStatsSnapshot();
 
     // Update smoothed VU meters
     for (int c = 0; c < 4; ++c) {
-        float target = stats.latestFrame.peakDb[c];
-        if (!controller_.IsDeviceConnected() ||
-            (lastDeckStatus_.mode != TransportMode::Playing && !stats.isRunning)) {
-            target = -60.0f;
+        float target = -60.0f;
+        if (activeTab_ == CaptureMode::VhsCapture) {
+            if (c < 2 && vhsStats.isMonitoring) target = vhsStats.peakDb[c];
+        } else {
+            target = stats.latestFrame.peakDb[c];
+            if (!controller_.IsDeviceConnected() ||
+                (lastDeckStatus_.mode != TransportMode::Playing && !stats.isRunning)) {
+                target = -60.0f;
+            }
         }
         if (target > smoothedVu_[c]) smoothedVu_[c] = target;
         else smoothedVu_[c] = std::max(-60.0f, smoothedVu_[c] - 2.2f);
@@ -618,11 +649,17 @@ void MainWindow::OnPaint() {
     D2D1_RECT_F leftArea{ pad, topY, pad + leftW, topY + availH };
     D2D1_RECT_F rightArea{ leftArea.right + pad, topY, clientW_ - pad, topY + availH };
 
-    DrawLeftStage(leftArea, stats, lastDeckStatus_);
+    if (activeTab_ == CaptureMode::VhsCapture) {
+        DrawVhsLeftStage(leftArea, vhsStats);
+    } else {
+        DrawLeftStage(leftArea, stats, lastDeckStatus_);
+    }
     DrawRightPanel(rightArea, stats);
 
-    // 3. Overlays (Device dropdown or Settings modal)
+    // 3. Overlays (Device dropdowns or Settings modal)
     if (showDeviceMenu_) DrawDeviceDropdownOverlay();
+    if (showVhsVideoMenu_) DrawVhsVideoDropdownOverlay();
+    if (showVhsAudioMenu_) DrawVhsAudioDropdownOverlay();
     if (showSettingsModal_) DrawSettingsModalOverlay(clientW_, clientH_);
 
     HRESULT hr = rt->EndDraw();
@@ -639,32 +676,45 @@ void MainWindow::DrawHeader(float W) {
 
     // Brand icon badge
     D2D1_RECT_F iconR{ 14, 12, 46, 44 };
-    d2d_.FillRounded(iconR, 8.0f, ThemeColors::AccentStrong);
-    d2d_.DrawTextStr(L"DV", iconR, d2d_.FontHeading(), ThemeColors::TextPrimary,
+    d2d_.FillRounded(iconR, 8.0f, activeTab_ == CaptureMode::VhsCapture ? ThemeColors::Amber : ThemeColors::AccentStrong);
+    d2d_.DrawTextStr(activeTab_ == CaptureMode::VhsCapture ? L"AV" : L"DV", iconR, d2d_.FontHeading(), ThemeColors::TextPrimary,
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    d2d_.DrawTextStr(L"MiniDV Transfer", { 56, 10, 225, 32 }, d2d_.FontTitle(), ThemeColors::TextPrimary);
-    d2d_.DrawTextStr(L"IEEE 1394  •  Re-imagined WinDV", { 56, 31, 260, 48 }, d2d_.FontSmall(), ThemeColors::TextMuted);
+    d2d_.DrawTextStr(activeTab_ == CaptureMode::VhsCapture ? L"VHS Analog Capture" : L"MiniDV Transfer",
+        { 56, 10, 232, 32 }, d2d_.FontTitle(), ThemeColors::TextPrimary);
+    d2d_.DrawTextStr(activeTab_ == CaptureMode::VhsCapture ? L"RGB / RCA to USB Converter" : L"IEEE 1394  •  Re-imagined WinDV",
+        { 56, 31, 240, 48 }, d2d_.FontSmall(), ThemeColors::TextMuted);
 
-    // Mode Tabs (centered-left)
+    // Mode Tabs (5 tabs)
     struct TabDef { CaptureMode mode; const wchar_t* label; const char* id; };
-    const TabDef tabs[4] = {
+    const TabDef tabs[5] = {
         { CaptureMode::OneClickPreservation, L"1-Click Preserve", "tab_1click" },
         { CaptureMode::ClassicCapture,       L"Classic Capture",  "tab_classic" },
         { CaptureMode::RecordToDv,           L"Record to DV",     "tab_rec2dv" },
-        { CaptureMode::AnalyzeAndSplit,      L"Analyze & Split",  "tab_analyze" }
+        { CaptureMode::AnalyzeAndSplit,      L"Analyze & Split",  "tab_analyze" },
+        { CaptureMode::VhsCapture,           L"VHS Capture",      "tab_vhs" }
     };
 
-    float tabX = 264.0f;
-    float tabW = 122.0f;
-    D2D1_RECT_F pillBg{ tabX - 4, 10, tabX + tabW * 4 + 16, 46 };
+    float tabX = 248.0f;
+    float tabW = 104.0f;
+    D2D1_RECT_F pillBg{ tabX - 4, 10, tabX + tabW * 5 + 20, 46 };
     d2d_.FillRounded(pillBg, 9.0f, ThemeColors::BgCanvas);
     d2d_.StrokeRounded(pillBg, 9.0f, ThemeColors::Border, 1.0f);
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         D2D1_RECT_F tr{ tabX + i * (tabW + 4), 14, tabX + i * (tabW + 4) + tabW, 42 };
         bool isAct = (activeTab_ == tabs[i].mode);
         DrawButton(tabs[i].id, tr, tabs[i].label, [this, m = tabs[i].mode]() {
+            if (activeTab_ == m) return;
+            if (m == CaptureMode::VhsCapture) {
+                if (!controller_.IsBusy()) controller_.StopMonitor();
+                vhsController_.StartMonitor();
+                vhsPreviewVersion_ = 0;
+            } else if (activeTab_ == CaptureMode::VhsCapture) {
+                if (!vhsController_.IsRecording()) vhsController_.StopMonitor();
+                controller_.EnsureMonitorRunning();
+                previewVersion_ = 0;
+            }
             activeTab_ = m;
         }, false, false, isAct, true, 6.0f);
     }
@@ -672,43 +722,73 @@ void MainWindow::DrawHeader(float W) {
     // Right side: Device Selector + Refresh + Settings
     float btnSettingsW = 86.0f;
     float btnRefW = 34.0f;
-    float devW = std::clamp(W - (pillBg.right + 20.0f) - btnSettingsW - btnRefW - 30.0f, 180.0f, 320.0f);
+    float devW = std::clamp(W - (pillBg.right + 16.0f) - btnSettingsW - btnRefW - 30.0f, 140.0f, 300.0f);
     float rx = W - 14.0f;
 
     D2D1_RECT_F setR{ rx - btnSettingsW, 13, rx, 43 };
     DrawButton("btn_settings", setR, L"Settings", [this]() {
         showSettingsModal_ = !showSettingsModal_;
         showDeviceMenu_ = false;
+        showVhsVideoMenu_ = false;
+        showVhsAudioMenu_ = false;
     }, false, false, showSettingsModal_, true, 6.0f);
 
     rx = setR.left - 8.0f;
     D2D1_RECT_F refR{ rx - btnRefW, 13, rx, 43 };
     DrawButton("btn_refresh_dev", refR, L"↻", [this]() {
-        RefreshDeviceList(false);
-        controller_.RunPreFlightChecks();
+        if (activeTab_ == CaptureMode::VhsCapture) {
+            vhsController_.RefreshDevices();
+            vhsController_.RestartMonitorIfActive();
+        } else {
+            RefreshDeviceList(false);
+            controller_.RunPreFlightChecks();
+        }
     }, false, false, false, true, 6.0f);
 
     rx = refR.left - 8.0f;
     deviceBtnRect_ = { rx - devW, 13, rx, 43 };
-    RegisterHit("btn_device_menu", deviceBtnRect_, [this]() {
-        showDeviceMenu_ = !showDeviceMenu_;
-        showSettingsModal_ = false;
-    }, true);
+    if (activeTab_ == CaptureMode::VhsCapture) {
+        RegisterHit("btn_device_menu", deviceBtnRect_, [this]() {
+            showVhsVideoMenu_ = !showVhsVideoMenu_;
+            showVhsAudioMenu_ = false;
+            showDeviceMenu_ = false;
+            showSettingsModal_ = false;
+        }, true);
+        bool devHover = (hoveredId_ == "btn_device_menu");
+        d2d_.FillRounded(deviceBtnRect_, 6.0f, devHover ? ThemeColors::BgControlHover : ThemeColors::BgControl);
+        d2d_.StrokeRounded(deviceBtnRect_, 6.0f, showVhsVideoMenu_ ? ThemeColors::Accent : ThemeColors::Border, 1.0f);
 
-    bool devHover = (hoveredId_ == "btn_device_menu");
-    d2d_.FillRounded(deviceBtnRect_, 6.0f, devHover ? ThemeColors::BgControlHover : ThemeColors::BgControl);
-    d2d_.StrokeRounded(deviceBtnRect_, 6.0f, showDeviceMenu_ ? ThemeColors::Accent : ThemeColors::Border, 1.0f);
+        VhsVideoDevice vd = vhsController_.ActiveVideoDevice();
+        D2D1_COLOR_F dotCol = vd.isSimulator ? ThemeColors::Amber : ThemeColors::Emerald;
+        d2d_.RT()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(deviceBtnRect_.left + 13, 28.0f), 4.5f, 4.5f), d2d_.Brush(dotCol));
+        d2d_.DrawTextStr(vd.name.empty() ? L"No USB Capture Device" : vd.name,
+            { deviceBtnRect_.left + 24, 13, deviceBtnRect_.right - 22, 43 },
+            d2d_.FontBody(), ThemeColors::TextPrimary);
+        d2d_.DrawTextStr(L"▾", { deviceBtnRect_.right - 20, 13, deviceBtnRect_.right - 6, 43 },
+            d2d_.FontBody(), ThemeColors::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        RegisterHit("btn_device_menu", deviceBtnRect_, [this]() {
+            showDeviceMenu_ = !showDeviceMenu_;
+            showVhsVideoMenu_ = false;
+            showVhsAudioMenu_ = false;
+            showSettingsModal_ = false;
+        }, true);
 
-    bool connected = controller_.IsDeviceConnected();
-    DeviceInfo activeDev = controller_.ActiveDevice();
-    D2D1_COLOR_F dotCol = connected ? (activeDev.isSimulator ? ThemeColors::Amber : ThemeColors::Emerald) : ThemeColors::Crimson;
-    d2d_.RT()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(deviceBtnRect_.left + 13, 28.0f), 4.5f, 4.5f), d2d_.Brush(dotCol));
+        bool devHover = (hoveredId_ == "btn_device_menu");
+        d2d_.FillRounded(deviceBtnRect_, 6.0f, devHover ? ThemeColors::BgControlHover : ThemeColors::BgControl);
+        d2d_.StrokeRounded(deviceBtnRect_, 6.0f, showDeviceMenu_ ? ThemeColors::Accent : ThemeColors::Border, 1.0f);
 
-    std::wstring devLabel = connected ? activeDev.name : L"No FireWire Device";
-    d2d_.DrawTextStr(devLabel, { deviceBtnRect_.left + 24, 13, deviceBtnRect_.right - 22, 43 },
-        d2d_.FontBody(), ThemeColors::TextPrimary);
-    d2d_.DrawTextStr(L"▾", { deviceBtnRect_.right - 20, 13, deviceBtnRect_.right - 6, 43 },
-        d2d_.FontBody(), ThemeColors::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool connected = controller_.IsDeviceConnected();
+        DeviceInfo activeDev = controller_.ActiveDevice();
+        D2D1_COLOR_F dotCol = connected ? (activeDev.isSimulator ? ThemeColors::Amber : ThemeColors::Emerald) : ThemeColors::Crimson;
+        d2d_.RT()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(deviceBtnRect_.left + 13, 28.0f), 4.5f, 4.5f), d2d_.Brush(dotCol));
+
+        std::wstring devLabel = connected ? activeDev.name : L"No FireWire Device";
+        d2d_.DrawTextStr(devLabel, { deviceBtnRect_.left + 24, 13, deviceBtnRect_.right - 22, 43 },
+            d2d_.FontBody(), ThemeColors::TextPrimary);
+        d2d_.DrawTextStr(L"▾", { deviceBtnRect_.right - 20, 13, deviceBtnRect_.right - 6, 43 },
+            d2d_.FontBody(), ThemeColors::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
 }
 
 void MainWindow::DrawLeftStage(const D2D1_RECT_F& area, const CaptureStats& stats, const DeckStatus& deck) {
@@ -1055,6 +1135,7 @@ void MainWindow::DrawRightPanel(const D2D1_RECT_F& area, const CaptureStats& sta
     case CaptureMode::ClassicCapture:       DrawClassicCapturePanel(inner, stats); break;
     case CaptureMode::RecordToDv:           DrawRecordToDvPanel(inner, stats); break;
     case CaptureMode::AnalyzeAndSplit:      DrawAnalyzePanel(inner, stats); break;
+    case CaptureMode::VhsCapture:           DrawVhsCapturePanel(inner, vhsController_.GetStatsSnapshot()); break;
     }
 
     DrawLogCard(logCard);
@@ -1493,6 +1574,479 @@ void MainWindow::DrawAnalyzePanel(const D2D1_RECT_F& a, const CaptureStats& stat
         }, false, false, false, !stats.isRunning, 7.0f);
 }
 
+void MainWindow::DrawVhsLeftStage(const D2D1_RECT_F& area, const VhsStats& vhs) {
+    const float gap = 12.0f;
+    const float transportH = 62.0f;
+    const float telemetryH = 148.0f;
+    const float monitorH = std::max(260.0f, (area.bottom - area.top) - transportH - telemetryH - gap * 2.0f);
+
+    D2D1_RECT_F monCard{ area.left, area.top, area.right, area.top + monitorH };
+    D2D1_RECT_F barCard{ area.left, monCard.bottom + gap, area.right, monCard.bottom + gap + transportH };
+    D2D1_RECT_F telCard{ area.left, barCard.bottom + gap, area.right, area.bottom };
+
+    // 1. VHS Video Monitor
+    d2d_.FillRounded(monCard, 10.0f, ThemeColors::BgCard);
+    d2d_.StrokeRounded(monCard, 10.0f, ThemeColors::Border, 1.0f);
+
+    const float innerPad = 10.0f;
+    const float toolbarH = 34.0f;
+    const float vuW = 68.0f;
+    D2D1_RECT_F well{ monCard.left + innerPad, monCard.top + innerPad, monCard.right - innerPad - vuW - 8.0f, monCard.bottom - toolbarH - 8.0f };
+    D2D1_RECT_F vuArea{ well.right + 8.0f, well.top, monCard.right - innerPad, well.bottom };
+
+    d2d_.FillRounded(well, 8.0f, ThemeColors::VideoWell);
+    d2d_.StrokeRounded(well, 8.0f, ThemeColors::Border, 1.0f);
+
+    auto& cfg = controller_.Config();
+    float targetAr = 4.0f / 3.0f;
+    float wellW = well.right - well.left - 4.0f;
+    float wellH = well.bottom - well.top - 4.0f;
+    float drawW = wellW;
+    float drawH = drawW / targetAr;
+    if (drawH > wellH) { drawH = wellH; drawW = drawH * targetAr; }
+    float vx = well.left + (well.right - well.left - drawW) * 0.5f;
+    float vy = well.top + (well.bottom - well.top - drawH) * 0.5f;
+    D2D1_RECT_F videoRect{ vx, vy, vx + drawW, vy + drawH };
+
+    if (previewBitmap_ && vhs.isMonitoring) {
+        d2d_.RT()->DrawBitmap(previewBitmap_, videoRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        d2d_.RT()->DrawRectangle(videoRect, d2d_.Brush(D2D1::ColorF(1, 1, 1, 0.08f)), 1.0f);
+    } else {
+        d2d_.DrawTextStr(L"ANALOG VHS SIGNAL STANDBY",
+            { well.left, well.top + wellH * 0.40f, well.right, well.top + wellH * 0.52f },
+            d2d_.FontHeading(), ThemeColors::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        d2d_.DrawTextStr(L"Connect RGB/RCA-to-USB converter to your VCR and press PLAY on the VCR",
+            { well.left + 20, well.top + wellH * 0.52f, well.right - 20, well.top + wellH * 0.64f },
+            d2d_.FontBody(), ThemeColors::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    // OSD overlay
+    {
+        bool pulse = ((animTick_ / 12) % 2) == 0;
+        std::wstring badgeText = vhs.isRunning ? (pulse ? L"● REC VHS" : L"○ REC VHS")
+            : (vhs.isMonitoring ? L"▶ VHS LIVE" : L"STANDBY");
+        D2D1_COLOR_F badgeCol = vhs.isRunning ? ThemeColors::Crimson
+            : (vhs.isMonitoring ? ThemeColors::Emerald : ThemeColors::TextSecondary);
+        D2D1_RECT_F bR{ well.left + 12, well.top + 10, well.left + 128, well.top + 34 };
+        d2d_.FillRounded(bR, 6.0f, ThemeColors::OsdBg);
+        d2d_.DrawTextStr(badgeText, bR, d2d_.FontMono(), badgeCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        wchar_t fmtBuf[96];
+        swprintf_s(fmtBuf, L"%dx%d  •  %.2f fps  •  %ls", vhs.width, vhs.height, vhs.fps, vhs.pixelFormat.c_str());
+        D2D1_RECT_F fR{ well.right - 310, well.top + 10, well.right - 12, well.top + 34 };
+        d2d_.FillRounded(fR, 6.0f, ThemeColors::OsdBg);
+        d2d_.DrawTextStr(fmtBuf, { fR.left + 8, fR.top, fR.right - 8, fR.bottom },
+            d2d_.FontMonoSmall(), ThemeColors::Accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        if (vhs.blueScreenDetected && vhs.isMonitoring) {
+            D2D1_RECT_F blR{ well.left + wellW * 0.5f - 115, well.top + 10, well.left + wellW * 0.5f + 115, well.top + 34 };
+            d2d_.FillRounded(blR, 6.0f, ThemeColors::AmberSoft);
+            d2d_.StrokeRounded(blR, 6.0f, ThemeColors::Amber, 1.0f);
+            d2d_.DrawTextStr(L"VCR BLUE SCREEN / NO SIGNAL", blR, d2d_.FontMonoSmall(), ThemeColors::Amber, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        D2D1_RECT_F tmR{ well.left + 12, well.bottom - 38, well.left + 160, well.bottom - 10 };
+        d2d_.FillRounded(tmR, 6.0f, ThemeColors::OsdBg);
+        d2d_.DrawTextStr(L"TIME " + FormatDuration(vhs.elapsedSeconds), { tmR.left + 10, tmR.top, tmR.right - 8, tmR.bottom },
+            d2d_.FontMono(), ThemeColors::TextPrimary);
+    }
+
+    DvFrameMetadata dummyMeta{};
+    dummyMeta.audio.channels = 2;
+    DrawAudioMeters(vuArea, dummyMeta);
+
+    // Monitor bottom quick toggles
+    float ty = monCard.bottom - toolbarH - 2.0f;
+    float tx = monCard.left + innerPad;
+    DrawButton("vhs_mon_btn", { tx, ty, tx + 124, ty + 26 },
+        vhs.isMonitoring ? L"USB Monitor: ON" : L"USB Monitor: OFF",
+        [this]() {
+            if (vhsController_.IsMonitoring()) vhsController_.StopMonitor();
+            else vhsController_.StartMonitor();
+        }, false, false, vhs.isMonitoring, !vhs.isRunning, 5.0f);
+    tx += 130;
+
+    DrawButton("vhs_deint_btn", { tx, ty, tx + 108, ty + 26 },
+        cfg.vhsDeinterlace ? L"Deint: Blend" : L"Deint: Off",
+        [this]() { controller_.Config().vhsDeinterlace = !controller_.Config().vhsDeinterlace; },
+        false, false, cfg.vhsDeinterlace, true, 5.0f);
+    tx += 114;
+
+    DrawButton("vhs_mask_btn", { tx, ty, tx + 126, ty + 26 },
+        cfg.vhsOverscanMask ? L"Overscan: ON" : L"Overscan: OFF",
+        [this]() { controller_.Config().vhsOverscanMask = !controller_.Config().vhsOverscanMask; },
+        false, false, cfg.vhsOverscanMask, true, 5.0f);
+    tx += 132;
+
+    DrawButton("vhs_range_btn", { tx, ty, tx + 134, ty + 26 },
+        (cfg.vhsColorRange == 0) ? L"Range: Full 0-255" : L"Range: TV 16-235",
+        [this]() {
+            controller_.Config().vhsColorRange = (controller_.Config().vhsColorRange == 0) ? 1 : 0;
+            vhsController_.ApplyLiveSettings();
+        }, false, false, cfg.vhsColorRange == 0, true, 5.0f);
+    tx += 140;
+
+    std::wstring audSumm = vhsController_.ActiveAudioDevice().name;
+    d2d_.DrawTextStr(audSumm, { tx, ty, monCard.right - innerPad, ty + 26 },
+        d2d_.FontMonoSmall(), ThemeColors::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    // 2. Picture / Color & Speaker Bar (middle card)
+    d2d_.FillRounded(barCard, 10.0f, ThemeColors::BgCard);
+    d2d_.StrokeRounded(barCard, 10.0f, ThemeColors::Border, 1.0f);
+
+    std::wstring procModeHdr = vhs.hwProcAmpAvailable
+        ? L"PICTURE CONTROLS (USB HARDWARE)"
+        : L"PICTURE CONTROLS (LIVE)";
+    d2d_.DrawTextStr(procModeHdr,
+        { barCard.left + 12, barCard.top + 5.0f, barCard.right - 308, barCard.top + 21.0f },
+        d2d_.FontMonoSmall(), vhs.hwProcAmpAvailable ? ThemeColors::Emerald : ThemeColors::TextMuted);
+
+    float ctrlLeft = barCard.left + 12.0f;
+    float ctrlRight = barCard.right - 308.0f;
+    float resetW = 52.0f;
+    float cGap = 8.0f;
+    float pillW = std::max(96.0f, (ctrlRight - ctrlLeft - resetW - cGap * 3.0f) / 3.0f);
+    float py0 = barCard.top + 24.0f;
+    float py1 = py0 + 28.0f;
+
+    auto drawPicPill = [&](const char* id, float px, const wchar_t* lbl, int& valRef) {
+        D2D1_RECT_F pr{ px, py0, px + pillW, py1 };
+        d2d_.FillRounded(pr, 6.0f, ThemeColors::BgCanvas);
+        d2d_.StrokeRounded(pr, 6.0f, ThemeColors::Border, 1.0f);
+
+        float bw = 24.0f;
+        DrawButton(std::string(id) + "_m", { pr.left + 2, pr.top + 2, pr.left + 2 + bw, pr.bottom - 2 }, L"-",
+            [this, &valRef]() {
+                valRef = std::max(-50, valRef - 5);
+                vhsController_.ApplyLiveSettings();
+            }, false, false, false, true, 4.0f);
+
+        std::wstring vStr = std::wstring(lbl) + L" " + (valRef > 0 ? L"+" : L"") + std::to_wstring(valRef);
+        d2d_.DrawTextStr(vStr, { pr.left + bw + 2, pr.top, pr.right - bw - 2, pr.bottom },
+            d2d_.FontMonoSmall(), valRef != 0 ? ThemeColors::Accent : ThemeColors::TextPrimary,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        DrawButton(std::string(id) + "_p", { pr.right - 2 - bw, pr.top + 2, pr.right - 2, pr.bottom - 2 }, L"+",
+            [this, &valRef]() {
+                valRef = std::min(50, valRef + 5);
+                vhsController_.ApplyLiveSettings();
+            }, false, false, false, true, 4.0f);
+    };
+
+    drawPicPill("vhs_br", ctrlLeft, L"Bright", controller_.Config().vhsBrightness);
+    drawPicPill("vhs_ct", ctrlLeft + pillW + cGap, L"Contr", controller_.Config().vhsContrast);
+    drawPicPill("vhs_st", ctrlLeft + (pillW + cGap) * 2.0f, L"Sat", controller_.Config().vhsSaturation);
+
+    DrawButton("vhs_pic_rst", { ctrlRight - resetW, py0, ctrlRight, py1 }, L"Reset",
+        [this]() { vhsController_.ResetPictureAdjustments(); },
+        false, false, false, (cfg.vhsBrightness != 0 || cfg.vhsContrast != 0 || cfg.vhsSaturation != 0 || cfg.vhsHue != 0), 5.0f);
+
+    float by = barCard.top + 13.0f;
+    DrawButton("vhs_spk_bar", { barCard.right - 298, by + 2, barCard.right - 134, by + 34 },
+        cfg.vhsMonitorAudio ? L"🔊 Speaker Monitor: ON" : L"🔇 Speaker Monitor: OFF",
+        [this]() {
+            controller_.Config().vhsMonitorAudio = !controller_.Config().vhsMonitorAudio;
+            vhsController_.ApplyLiveSettings();
+        }, false, false, cfg.vhsMonitorAudio, true, 6.0f);
+
+    d2d_.DrawTextStr(FormatDuration(vhs.elapsedSeconds), { barCard.right - 126, by + 2, barCard.right - 14, by + 34 },
+        d2d_.FontMonoLarge(), vhs.isRunning ? ThemeColors::Crimson : ThemeColors::Accent,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // 3. Bottom VHS Telemetry Card
+    d2d_.FillRounded(telCard, 10.0f, ThemeColors::BgCard);
+    d2d_.StrokeRounded(telCard, 10.0f, ThemeColors::Border, 1.0f);
+
+    float pad = 12.0f;
+    d2d_.DrawTextStr(L"VHS CAPTURE TELEMETRY & STATUS",
+        { telCard.left + pad, telCard.top + 8, telCard.left + 320, telCard.top + 26 },
+        d2d_.FontSmall(), ThemeColors::TextSecondary);
+
+    std::wstring stMsg = vhs.lastError.empty() ? vhs.statusMessage : vhs.lastError;
+    d2d_.DrawTextStr(stMsg, { telCard.left + pad, telCard.top + 30, telCard.right - pad, telCard.top + 54 },
+        d2d_.FontMonoSmall(), vhs.lastError.empty() ? ThemeColors::TextPrimary : ThemeColors::Crimson);
+
+    float tileY = telCard.top + 62.0f;
+    float tileH = telCard.bottom - tileY - 10.0f;
+    float totalW = (telCard.right - telCard.left) - pad * 2.0f;
+    float tileGap = 8.0f;
+    float tileW = (totalW - tileGap * 5.0f) / 6.0f;
+
+    wchar_t resBuf[32], diskBuf[32], timerBuf[32];
+    swprintf_s(resBuf, L"%dx%d", vhs.width, vhs.height);
+    swprintf_s(diskBuf, L"%.1f GB", vhs.freeDiskSpaceGB);
+    if (vhs.autoStopRemainingSec >= 0) {
+        swprintf_s(timerBuf, L"%02d:%02d", vhs.autoStopRemainingSec / 60, vhs.autoStopRemainingSec % 60);
+    } else if (cfg.vhsAutoStopMinutes > 0) {
+        swprintf_s(timerBuf, L"%d min", cfg.vhsAutoStopMinutes);
+    } else {
+        wcscpy_s(timerBuf, L"Manual");
+    }
+
+    std::wstring sceneTxt = cfg.vhsAutoSplitScenes
+        ? (std::to_wstring(std::max(1, vhs.scenesCreated)) + L" clip(s)")
+        : L"Single";
+
+    struct VhsKpi { std::wstring lbl; std::wstring val; D2D1_COLOR_F col; };
+    VhsKpi kpis[6] = {
+        { L"CAPTURED", std::to_wstring(vhs.capturedFrames) + L" fr", ThemeColors::TextPrimary },
+        { L"DROPPED",  std::to_wstring(vhs.droppedFrames), vhs.droppedFrames == 0 ? ThemeColors::Emerald : ThemeColors::Crimson },
+        { L"SCENES",   sceneTxt, ThemeColors::Accent },
+        { L"FILE SIZE",FormatBytesHuman(vhs.bytesWritten), ThemeColors::TextPrimary },
+        { L"AUTO-STOP",timerBuf, ThemeColors::TextPrimary },
+        { L"FREE DISK",diskBuf, ThemeColors::TextPrimary }
+    };
+
+    for (int i = 0; i < 6; ++i) {
+        D2D1_RECT_F tr{ telCard.left + pad + i * (tileW + tileGap), tileY, telCard.left + pad + i * (tileW + tileGap) + tileW, tileY + tileH };
+        d2d_.FillRounded(tr, 6.0f, ThemeColors::BgCanvas);
+        d2d_.StrokeRounded(tr, 6.0f, ThemeColors::Border, 1.0f);
+        d2d_.DrawTextStr(kpis[i].lbl, { tr.left + 8, tr.top + 6, tr.right - 6, tr.top + 22 },
+            d2d_.FontMonoSmall(), ThemeColors::TextMuted);
+        d2d_.DrawTextStr(kpis[i].val, { tr.left + 8, tr.top + 26, tr.right - 6, tr.bottom - 6 },
+            d2d_.FontMono(), kpis[i].col);
+    }
+}
+
+void MainWindow::DrawVhsCapturePanel(const D2D1_RECT_F& a, const VhsStats& vhs) {
+    auto& cfg = controller_.Config();
+    float y = a.top;
+
+    d2d_.DrawTextStr(L"VHS / Analog USB Capture", { a.left, y, a.right, y + 24 }, d2d_.FontTitle(), ThemeColors::TextPrimary);
+    y += 22;
+    d2d_.DrawTextStr(L"Transfer VHS tapes from your VCR via an RGB / RCA-to-USB converter",
+        { a.left, y, a.right, y + 18 }, d2d_.FontSmall(), ThemeColors::TextMuted);
+    y += 24;
+
+    // USB Video & Audio source selectors
+    float halfW = (a.right - a.left - 6.0f) * 0.5f;
+    vhsVideoBtnRect_ = { a.left, y, a.left + halfW, y + 28 };
+    vhsAudioBtnRect_ = { vhsVideoBtnRect_.right + 6, y, a.right, y + 28 };
+
+    DrawButton("vhs_vid_sel", vhsVideoBtnRect_, L"Vid: " + vhsController_.ActiveVideoDevice().name, [this]() {
+        showVhsVideoMenu_ = !showVhsVideoMenu_;
+        showVhsAudioMenu_ = false;
+        showDeviceMenu_ = false;
+    }, false, false, showVhsVideoMenu_, !vhs.isRunning, 5.0f);
+
+    DrawButton("vhs_aud_sel", vhsAudioBtnRect_, L"Aud: " + vhsController_.ActiveAudioDevice().name, [this]() {
+        showVhsAudioMenu_ = !showVhsAudioMenu_;
+        showVhsVideoMenu_ = false;
+        showDeviceMenu_ = false;
+    }, false, false, showVhsAudioMenu_, !vhs.isRunning, 5.0f);
+    y += 34;
+
+    // Destination Folder
+    D2D1_RECT_F dirBox{ a.left, y, a.right - 134, y + 28 };
+    d2d_.FillRounded(dirBox, 6.0f, ThemeColors::BgCanvas);
+    d2d_.StrokeRounded(dirBox, 6.0f, ThemeColors::Border, 1.0f);
+    d2d_.DrawTextStr(ShortenPath(cfg.outputFolder, 32), { dirBox.left + 8, dirBox.top, dirBox.right - 8, dirBox.bottom },
+        d2d_.FontMonoSmall(), ThemeColors::TextSecondary);
+    DrawButton("vhs_browse", { dirBox.right + 6, y, dirBox.right + 72, y + 28 }, L"Folder", [this]() {
+        BrowseForFolder(controller_.Config().outputFolder);
+    });
+    DrawButton("vhs_open", { dirBox.right + 78, y, a.right, y + 28 }, L"Open", [this]() {
+        OpenFolderInExplorer(controller_.Config().outputFolder);
+    });
+    y += 34;
+
+    // Tape Name + Optional Manual Recording Date
+    DrawButton("vhs_name", { a.left, y, a.left + halfW, y + 28 }, L"Tape: " + cfg.vhsTapeName, [this]() {
+        PromptTextInput(L"VHS Tape Name", L"Enter tape name for output file:", controller_.Config().vhsTapeName);
+    }, false, false, false, !vhs.isRunning, 5.0f);
+
+    std::wstring dtLbl = cfg.vhsManualDate.empty() ? L"Date: None (Set...)" : (L"Date: " + cfg.vhsManualDate);
+    DrawButton("vhs_date", { a.left + halfW + 6, y, a.right, y + 28 }, dtLbl, [this]() {
+        std::wstring val = controller_.Config().vhsManualDate;
+        if (PromptTextInput(L"Optional Tape Recording Date",
+                L"Enter YYYY-MM-DD (or YYYY-MM-DD HH:MM:SS) — embedded in MP4/AVI for Google Photos timeline:", val, true)) {
+            controller_.Config().vhsManualDate = val;
+        }
+    }, false, false, !cfg.vhsManualDate.empty(), !vhs.isRunning, 5.0f);
+    y += 34;
+
+    // Output Format (MP4 H.264/AAC vs Lossless YUY2 AVI)
+    DrawButton("vhs_fmt_mp4", { a.left, y, a.left + halfW, y + 28 }, L"MP4 (H.264 / AAC)", [this]() {
+        controller_.Config().vhsOutputFormat = 0;
+    }, false, false, cfg.vhsOutputFormat == 0, !vhs.isRunning, 5.0f);
+    DrawButton("vhs_fmt_avi", { a.left + halfW + 6, y, a.right, y + 28 }, L"Lossless YUY2 AVI", [this]() {
+        controller_.Config().vhsOutputFormat = 1;
+    }, false, false, cfg.vhsOutputFormat == 1, !vhs.isRunning, 5.0f);
+    y += 34;
+
+    // Video Standard (Auto / NTSC / PAL) + Input (Composite RCA / S-Video)
+    float w3 = (a.right - a.left - 12.0f) / 3.0f;
+    DrawButton("vhs_std_auto", { a.left, y, a.left + w3, y + 26 }, L"Auto Std", [this]() {
+        controller_.Config().vhsVideoStandard = 0;
+        vhsController_.RestartMonitorIfActive();
+    }, false, false, cfg.vhsVideoStandard == 0, !vhs.isRunning, 5.0f);
+    DrawButton("vhs_std_ntsc", { a.left + w3 + 6, y, a.left + 2 * w3 + 6, y + 26 }, L"NTSC (480)", [this]() {
+        controller_.Config().vhsVideoStandard = 1;
+        vhsController_.RestartMonitorIfActive();
+    }, false, false, cfg.vhsVideoStandard == 1, !vhs.isRunning, 5.0f);
+    DrawButton("vhs_std_pal", { a.left + 2 * w3 + 12, y, a.right, y + 26 }, L"PAL (576)", [this]() {
+        controller_.Config().vhsVideoStandard = 2;
+        vhsController_.RestartMonitorIfActive();
+    }, false, false, cfg.vhsVideoStandard == 2, !vhs.isRunning, 5.0f);
+    y += 32;
+
+    DrawButton("vhs_in_rca", { a.left, y, a.left + halfW, y + 26 }, L"Input: Composite (RCA)", [this]() {
+        controller_.Config().vhsInputType = 0;
+        vhsController_.RestartMonitorIfActive();
+    }, false, false, cfg.vhsInputType == 0, !vhs.isRunning, 5.0f);
+    DrawButton("vhs_in_svid", { a.left + halfW + 6, y, a.right, y + 26 }, L"Input: S-Video", [this]() {
+        controller_.Config().vhsInputType = 1;
+        vhsController_.RestartMonitorIfActive();
+    }, false, false, cfg.vhsInputType == 1, !vhs.isRunning, 5.0f);
+    y += 32;
+
+    // MP4 Quality Preset + Auto-Stop Timer steppers
+    const wchar_t* qualNames[3] = { L"High 10M", L"Std 6M", L"3.5 Mbps" };
+    DrawStepperRow("vhs_qual", { a.left, y, a.right, y + 28 }, L"MP4 H.264 Bitrate",
+        qualNames[std::clamp(cfg.vhsQualityPreset, 0, 2)],
+        [this]() { auto& q = controller_.Config().vhsQualityPreset; q = std::min(2, q + 1); },
+        [this]() { auto& q = controller_.Config().vhsQualityPreset; q = std::max(0, q - 1); });
+    y += 30;
+
+    static constexpr int kTimers[6] = { 0, 30, 60, 120, 180, 240 };
+    std::wstring timerTxt = (cfg.vhsAutoStopMinutes == 0) ? L"Manual" : (std::to_wstring(cfg.vhsAutoStopMinutes) + L" min");
+    DrawStepperRow("vhs_timer", { a.left, y, a.right, y + 28 }, L"Auto-Stop Timer", timerTxt,
+        [this]() {
+            int cur = controller_.Config().vhsAutoStopMinutes;
+            int prev = 0;
+            for (int t : kTimers) { if (t < cur) prev = t; }
+            controller_.Config().vhsAutoStopMinutes = prev;
+        },
+        [this]() {
+            int cur = controller_.Config().vhsAutoStopMinutes;
+            int next = 240;
+            for (int t : kTimers) { if (t > cur) { next = t; break; } }
+            controller_.Config().vhsAutoStopMinutes = next;
+        });
+    y += 32;
+
+    // VHS Toggles
+    const float rowH = 22.0f;
+    DrawToggleRow("vhs_t_deint", { a.left, y, a.right, y + rowH }, L"Blend deinterlace (smooth VHS motion)", cfg.vhsDeinterlace,
+        [this]() { controller_.Config().vhsDeinterlace = !controller_.Config().vhsDeinterlace; });
+    y += rowH;
+    DrawToggleRow("vhs_t_mask",  { a.left, y, a.right, y + rowH }, L"Mask VHS bottom head-switching static", cfg.vhsOverscanMask,
+        [this]() { controller_.Config().vhsOverscanMask = !controller_.Config().vhsOverscanMask; });
+    y += rowH;
+    DrawToggleRow("vhs_t_aud",   { a.left, y, a.right, y + rowH }, L"Monitor VCR audio on PC speakers", cfg.vhsMonitorAudio,
+        [this]() { controller_.Config().vhsMonitorAudio = !controller_.Config().vhsMonitorAudio; vhsController_.ApplyLiveSettings(); });
+    y += rowH;
+    DrawToggleRow("vhs_t_blue",  { a.left, y, a.right, y + rowH }, L"Auto-stop on VCR blue screen (15s)", cfg.vhsAutoStopBlueScreen,
+        [this]() { controller_.Config().vhsAutoStopBlueScreen = !controller_.Config().vhsAutoStopBlueScreen; });
+    y += rowH;
+    DrawToggleRow("vhs_t_split", { a.left, y, a.right, y + rowH }, L"Auto-split clip on significant scene change", cfg.vhsAutoSplitScenes,
+        [this]() { if (!vhsController_.IsRecording()) controller_.Config().vhsAutoSplitScenes = !controller_.Config().vhsAutoSplitScenes; });
+    y += rowH + 2.0f;
+
+    const wchar_t* sensLabels[3] = { L"Sensitivity: Low", L"Sensitivity: Med", L"Sensitivity: High" };
+    int sensIdx = std::clamp(cfg.vhsSceneSensitivity, 0, 2);
+    bool splitOptsEnabled = cfg.vhsAutoSplitScenes && !vhs.isRunning;
+    DrawButton("vhs_split_sens", { a.left, y, a.left + halfW, y + 24 }, sensLabels[sensIdx],
+        [this]() {
+            auto& s = controller_.Config().vhsSceneSensitivity;
+            s = (s + 1) % 3;
+        }, false, false, cfg.vhsAutoSplitScenes, splitOptsEnabled, 5.0f);
+
+    DrawButton("vhs_split_min", { a.left + halfW + 6, y, a.right, y + 24 },
+        L"Min Clip: " + std::to_wstring(cfg.vhsSceneMinSeconds) + L"s",
+        [this]() {
+            static constexpr int kMinVals[5] = { 5, 10, 15, 30, 60 };
+            int cur = controller_.Config().vhsSceneMinSeconds;
+            int next = kMinVals[0];
+            for (int v : kMinVals) { if (v > cur) { next = v; break; } }
+            controller_.Config().vhsSceneMinSeconds = next;
+        }, false, false, cfg.vhsAutoSplitScenes, splitOptsEnabled, 5.0f);
+    y += 27.0f;
+
+    DrawToggleRow("vhs_t_gp",    { a.left, y, a.right, y + rowH }, L"Upload finished clip(s) to Google Photos", cfg.vhsUploadToGooglePhotos,
+        [this]() { controller_.Config().vhsUploadToGooglePhotos = !controller_.Config().vhsUploadToGooglePhotos; });
+
+    // Big CTA Record / Stop button
+    D2D1_RECT_F ctaR{ a.left, a.bottom - 42.0f, a.right, a.bottom };
+    if (vhs.isRunning) {
+        DrawButton("vhs_stop", ctaR, L"⏹  Stop & Finalize VHS Recording", [this]() {
+            vhsController_.StopRecording();
+        }, false, true, false, true, 8.0f);
+    } else {
+        DrawButton("vhs_start", ctaR, L"●  Start VHS Capture", [this]() {
+            vhsController_.StartRecording();
+        }, true, false, false, true, 8.0f);
+    }
+}
+
+void MainWindow::DrawVhsVideoDropdownOverlay() {
+    auto devs = vhsController_.VideoDevices();
+    float menuW = std::max(340.0f, vhsVideoBtnRect_.right - vhsVideoBtnRect_.left);
+    float itemH = 42.0f;
+    float menuH = std::max(56.0f, devs.size() * itemH + 16.0f);
+    D2D1_RECT_F mr{ std::max(10.0f, deviceBtnRect_.right - menuW), deviceBtnRect_.bottom + 6.0f,
+                    std::max(350.0f, deviceBtnRect_.right), deviceBtnRect_.bottom + 6.0f + menuH };
+
+    d2d_.FillRounded(mr, 8.0f, ThemeColors::BgHeader);
+    d2d_.StrokeRounded(mr, 8.0f, ThemeColors::Accent, 1.2f);
+
+    VhsVideoDevice cur = vhsController_.ActiveVideoDevice();
+    float y = mr.top + 8.0f;
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const auto& d = devs[i];
+        D2D1_RECT_F ir{ mr.left + 8, y, mr.right - 8, y + itemH - 4 };
+        std::string hid = "vhsvid_" + std::to_string(i);
+        RegisterHit(hid, ir, [this, id = d.id]() {
+            showVhsVideoMenu_ = false;
+            vhsController_.SelectVideoDevice(id);
+        }, true);
+
+        bool sel = (d.id == cur.id);
+        bool hov = (hoveredId_ == hid);
+        if (sel) d2d_.FillRounded(ir, 6.0f, ThemeColors::AccentSoft);
+        else if (hov) d2d_.FillRounded(ir, 6.0f, ThemeColors::BgControlHover);
+
+        d2d_.DrawTextStr(d.name, { ir.left + 10, ir.top + 2, ir.right - 10, ir.top + 20 },
+            d2d_.FontBody(), sel ? ThemeColors::Accent : ThemeColors::TextPrimary);
+        d2d_.DrawTextStr(d.subtitle, { ir.left + 10, ir.top + 19, ir.right - 10, ir.bottom - 2 },
+            d2d_.FontSmall(), ThemeColors::TextMuted);
+        y += itemH;
+    }
+}
+
+void MainWindow::DrawVhsAudioDropdownOverlay() {
+    auto devs = vhsController_.AudioDevices();
+    float menuW = 340.0f;
+    float itemH = 34.0f;
+    float menuH = std::max(50.0f, devs.size() * itemH + 16.0f);
+    D2D1_RECT_F mr{ vhsAudioBtnRect_.right - menuW, vhsAudioBtnRect_.bottom + 6.0f,
+                    vhsAudioBtnRect_.right, vhsAudioBtnRect_.bottom + 6.0f + menuH };
+
+    d2d_.FillRounded(mr, 8.0f, ThemeColors::BgHeader);
+    d2d_.StrokeRounded(mr, 8.0f, ThemeColors::Accent, 1.2f);
+
+    VhsAudioDevice cur = vhsController_.ActiveAudioDevice();
+    float y = mr.top + 8.0f;
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const auto& d = devs[i];
+        D2D1_RECT_F ir{ mr.left + 8, y, mr.right - 8, y + itemH - 4 };
+        std::string hid = "vhsaud_" + std::to_string(i);
+        RegisterHit(hid, ir, [this, wid = d.waveInId]() {
+            showVhsAudioMenu_ = false;
+            vhsController_.SelectAudioDevice(wid);
+        }, true);
+
+        bool sel = (d.waveInId == cur.waveInId);
+        bool hov = (hoveredId_ == hid);
+        if (sel) d2d_.FillRounded(ir, 6.0f, ThemeColors::AccentSoft);
+        else if (hov) d2d_.FillRounded(ir, 6.0f, ThemeColors::BgControlHover);
+
+        d2d_.DrawTextStr(d.name, { ir.left + 10, ir.top, ir.right - 10, ir.bottom },
+            d2d_.FontBody(), sel ? ThemeColors::Accent : ThemeColors::TextPrimary);
+        y += itemH;
+    }
+}
+
 void MainWindow::DrawLogCard(const D2D1_RECT_F& area) {
     d2d_.FillRounded(area, 10.0f, ThemeColors::BgCard);
     d2d_.StrokeRounded(area, 10.0f, ThemeColors::Border, 1.0f);
@@ -1500,7 +2054,9 @@ void MainWindow::DrawLogCard(const D2D1_RECT_F& area) {
     d2d_.DrawTextStr(L"ACTIVITY & DIAGNOSTIC LOG", { area.left + 12, area.top + 6, area.right - 12, area.top + 22 },
         d2d_.FontMonoSmall(), ThemeColors::TextMuted);
 
-    auto logs = controller_.GetLogSnapshot(10);
+    auto logs = (activeTab_ == CaptureMode::VhsCapture)
+        ? vhsController_.GetLogSnapshot(10)
+        : controller_.GetLogSnapshot(10);
     float ly = area.top + 24.0f;
     float rowH = 17.0f;
     int maxVisible = std::max(1, static_cast<int>((area.bottom - ly - 6.0f) / rowH));
@@ -1558,7 +2114,7 @@ void MainWindow::DrawSettingsModalOverlay(float W, float H) {
     d2d_.RT()->FillRectangle(full, d2d_.Brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f)));
     RegisterHit("modal_scrim", full, [this]() { showSettingsModal_ = false; }, true);
 
-    float mw = 560.0f, mh = 588.0f;
+    float mw = 560.0f, mh = 622.0f;
     D2D1_RECT_F card{ (W - mw) * 0.5f, (H - mh) * 0.5f, (W + mw) * 0.5f, (H + mh) * 0.5f };
     RegisterHit("modal_body", card, []() {}, true); // Swallow clicks inside modal
 
@@ -1584,7 +2140,20 @@ void MainWindow::DrawSettingsModalOverlay(float W, float H) {
     DrawStepperRow("set_eot", { x0, y, x1, y + 32 }, L"Blank tail End-of-Tape timeout (sec)", std::to_wstring(cfg.endOfTapeBlankTimeoutSec) + L" s",
         [this]() { auto& t = controller_.Config().endOfTapeBlankTimeoutSec; t = std::max(3, t - 2); },
         [this]() { auto& t = controller_.Config().endOfTapeBlankTimeoutSec; t = std::min(60, t + 2); });
-    y += 42;
+    y += 32;
+
+    std::wstring mcpLbl = L"Embedded MCP Server (127.0.0.1:" + std::to_wstring(cfg.mcpServerPort) + L"/mcp)" +
+        (mcpServer_ && mcpServer_->IsRunning() ? L"  ● Running" : L"  ○ Off");
+    DrawToggleRow("set_mcp", { x0, y, x1, y + 28 }, mcpLbl, cfg.enableMcpServer,
+        [this]() {
+            auto& en = controller_.Config().enableMcpServer;
+            en = !en;
+            if (mcpServer_) {
+                if (en) mcpServer_->Start(controller_.Config().mcpServerPort);
+                else mcpServer_->Stop();
+            }
+        });
+    y += 36;
 
     // Google Photos section
     d2d_.DrawTextStr(L"GOOGLE PHOTOS UPLOAD (LIBRARY API)", { x0, y, x1 - 150, y + 20 },

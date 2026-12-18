@@ -2,7 +2,10 @@
 
 #include "d2d_theme.h"
 #include "core/capture_controller.h"
+#include "core/vhs_capture.h"
+#include "core/mcp_server.h"
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -81,9 +84,13 @@ private:
     void DrawClassicCapturePanel(const D2D1_RECT_F& area, const CaptureStats& stats);
     void DrawRecordToDvPanel(const D2D1_RECT_F& area, const CaptureStats& stats);
     void DrawAnalyzePanel(const D2D1_RECT_F& area, const CaptureStats& stats);
+    void DrawVhsLeftStage(const D2D1_RECT_F& area, const VhsStats& vhs);
+    void DrawVhsCapturePanel(const D2D1_RECT_F& area, const VhsStats& vhs);
     void DrawLogCard(const D2D1_RECT_F& area);
 
     void DrawDeviceDropdownOverlay();
+    void DrawVhsVideoDropdownOverlay();
+    void DrawVhsAudioDropdownOverlay();
     void DrawSettingsModalOverlay(float W, float H);
 
     void SyncPreviewBitmap();
@@ -97,8 +104,11 @@ private:
     int previewBmpW_ = 0;
     int previewBmpH_ = 0;
     uint64_t previewVersion_ = 0;
+    uint64_t vhsPreviewVersion_ = 0;
 
     CaptureController controller_;
+    VhsCaptureController vhsController_;
+    std::unique_ptr<McpServer> mcpServer_;
     std::vector<DeviceInfo> devices_;
     CaptureMode activeTab_ = CaptureMode::OneClickPreservation;
 
@@ -113,6 +123,10 @@ private:
 
     bool showDeviceMenu_ = false;
     D2D1_RECT_F deviceBtnRect_{};
+    bool showVhsVideoMenu_ = false;
+    D2D1_RECT_F vhsVideoBtnRect_{};
+    bool showVhsAudioMenu_ = false;
+    D2D1_RECT_F vhsAudioBtnRect_{};
     bool showSettingsModal_ = false;
     uint32_t animTick_ = 0;
     float smoothedVu_[4] = { -60.0f, -60.0f, -60.0f, -60.0f };

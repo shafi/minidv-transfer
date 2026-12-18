@@ -54,7 +54,8 @@ enum class CaptureMode {
     OneClickPreservation = 0,
     ClassicCapture,
     RecordToDv,
-    AnalyzeAndSplit
+    AnalyzeAndSplit,
+    VhsCapture
 };
 
 enum class TransportMode {

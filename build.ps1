@@ -53,7 +53,10 @@ $coreSources = @(
     "src\core\directshow_engine.cpp",
     "src\core\capture_controller.cpp",
     "src\core\config.cpp",
-    "src\core\google_photos.cpp"
+    "src\core\google_photos.cpp",
+    "src\core\vhs_writer.cpp",
+    "src\core\vhs_capture.cpp",
+    "src\core\mcp_server.cpp"
 )
 
 $uiSources = @(
@@ -69,7 +72,7 @@ $testSources = @(
 $allAppSources = ($coreSources + $uiSources) -join " "
 $allTestSources = ($coreSources + $testSources) -join " "
 
-$libs = "d2d1.lib dwrite.lib dwmapi.lib ole32.lib oleaut32.lib strmiids.lib uuid.lib comdlg32.lib shell32.lib shlwapi.lib user32.lib gdi32.lib advapi32.lib comctl32.lib winmm.lib uxtheme.lib winhttp.lib bcrypt.lib crypt32.lib ws2_32.lib"
+$libs = "d2d1.lib dwrite.lib dwmapi.lib ole32.lib oleaut32.lib strmiids.lib uuid.lib comdlg32.lib shell32.lib shlwapi.lib user32.lib gdi32.lib advapi32.lib comctl32.lib winmm.lib uxtheme.lib winhttp.lib bcrypt.lib crypt32.lib ws2_32.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib"
 
 # Generate manifest for DPI awareness & Common Controls v6
 $manifestPath = Join-Path $buildDir "MiniDVTransfer.manifest"

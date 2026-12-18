@@ -1,3 +1,8 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "core/dv_types.h"
 #include "core/config.h"
 #include "core/dv_parser.h"
@@ -8,6 +13,9 @@
 #include "core/dv_simulator.h"
 #include "core/capture_controller.h"
 #include "core/google_photos.h"
+#include "core/vhs_writer.h"
+#include "core/vhs_capture.h"
+#include "core/mcp_server.h"
 
 #include <objbase.h>
 #include <iostream>
@@ -23,10 +31,10 @@ static int gFailures = 0;
 #define EXPECT(cond, msg) \
     do { \
         if (!(cond)) { \
-            std::cerr << "[FAIL] " << msg << " (line " << __LINE__ << ")\n"; \
+            std::cerr << "[FAIL] " << msg << " (line " << __LINE__ << ")\n" << std::flush; \
             gFailures++; \
         } else { \
-            std::cout << "[PASS] " << msg << "\n"; \
+            std::cout << "[PASS] " << msg << "\n" << std::flush; \
         } \
     } while (0)
 
@@ -367,6 +375,316 @@ void TestGooglePhotosHelpers() {
            "Round-tripped all Google Photos & album configuration fields");
 }
 
+void TestVhsCapturePipeline() {
+    std::cout << "\n--- Test 6: VHS / Analog USB Capture (MP4 H.264/AAC, Lossless YUY2 AVI & Simulator) ---\n";
+
+    std::wstring dir = GetTempTestDir() + L"\\VhsTest";
+    EnsureDirectoryExists(dir);
+    DvDateTime dt1996 = ParseManualDateString(L"1996-08-14");
+    EXPECT(dt1996.valid && dt1996.year == 1996 && dt1996.month == 8 && dt1996.day == 14,
+           "Parsed manual VHS recording date 1996-08-14");
+
+    // 1. Test VhsMediaWriter MP4 (H.264/AAC via Media Foundation IMFSinkWriter)
+    std::wstring mp4Path = dir + L"\\vhs_test.mp4";
+    {
+        VhsMediaWriter mw;
+        std::wstring err;
+        bool opened = mw.Open(mp4Path, VhsOutputFormat::Mp4H264, 720, 480, 30000, 1001,
+                              VhsQualityPreset::Standard6Mbps, dt1996, err);
+        EXPECT(opened, "Opened Media Foundation H.264/AAC MP4 writer");
+        if (opened) {
+            std::vector<uint8_t> bgra(720 * 480 * 4, 128);
+            std::vector<int16_t> pcm(1600 * 2, 1000);
+            for (int f = 0; f < 15; ++f) {
+                int64_t ts = static_cast<int64_t>(f) * 333667LL;
+                mw.WriteVideoFrame(bgra.data(), 720, 480, ts, 333667LL);
+                mw.WriteAudioPcm(pcm.data(), 1600, ts);
+            }
+            EXPECT(mw.Close(true), "Finalized MP4 file and applied manual date timestamp");
+        }
+    }
+    {
+        std::ifstream f(mp4Path, std::ios::binary);
+        std::string hdr(64, '\0');
+        f.read(&hdr[0], 64);
+        EXPECT(hdr.find("ftyp") != std::string::npos, "Generated valid MP4 container containing ftyp box");
+    }
+    {
+        uint64_t qtSec = 0;
+        uint64_t expectedQt = DvDateTimeToQuickTimeUtcSeconds(dt1996);
+        EXPECT(ReadMp4CreationTimeQuickTimeUtc(mp4Path, qtSec) && qtSec > 0 && qtSec == expectedQt,
+               "Embedded historical 1996-08-14 creation_time inside MP4 mvhd atom for Google Photos timeline");
+    }
+
+    // 2. Test VhsMediaWriter Lossless YUY2 AVI
+    std::wstring aviPath = dir + L"\\vhs_yuy2.avi";
+    {
+        VhsMediaWriter aw;
+        std::wstring err;
+        EXPECT(aw.Open(aviPath, VhsOutputFormat::AviYuy2Lossless, 720, 480, 30000, 1001,
+                       VhsQualityPreset::High10Mbps, dt1996, err),
+               "Opened Lossless YUY2 OpenDML AVI writer");
+        std::vector<uint8_t> bgra(720 * 480 * 4, 200);
+        std::vector<int16_t> pcm(1600 * 2, 500);
+        for (int f = 0; f < 10; ++f) {
+            aw.WriteVideoFrame(bgra.data(), 720, 480, 0, 0);
+            aw.WriteAudioPcm(pcm.data(), 1600, 0);
+        }
+        EXPECT(aw.Close(true), "Finalized Lossless YUY2 AVI with ICRD/IDIT metadata");
+    }
+    {
+        std::ifstream f(aviPath, std::ios::binary);
+        std::string hdr(8192, '\0');
+        f.read(&hdr[0], 8192);
+        EXPECT(hdr.find("YUY2") != std::string::npos &&
+               hdr.find("1996-08-14") != std::string::npos &&
+               hdr.find("Wed Aug 14") != std::string::npos,
+               "YUY2 AVI header contains YUY2 FourCC, ICRD, and IDIT metadata");
+    }
+
+    // 3. Test VhsCaptureController end-to-end with Virtual VCR Simulator
+    CaptureConfig cfg;
+    cfg.outputFolder = dir;
+    cfg.vhsTapeName = L"Birthday1996";
+    cfg.vhsManualDate = L"1996-08-14";
+    cfg.vhsOutputFormat = 0; // MP4
+    cfg.vhsVideoStandard = 1; // NTSC 720x480
+    cfg.vhsDeinterlace = true;
+    cfg.vhsOverscanMask = true;
+    cfg.vhsMonitorAudio = false;
+
+    VhsCaptureController vhs(cfg);
+    auto vDevs = vhs.VideoDevices();
+    auto aDevs = vhs.AudioDevices();
+    EXPECT(!vDevs.empty() && !aDevs.empty(), "Enumerated VHS video and audio devices (includes Virtual VCR)");
+
+    std::wstring simVidId;
+    for (const auto& d : vDevs) if (d.isSimulator) simVidId = d.id;
+    EXPECT(!simVidId.empty() && vhs.SelectVideoDevice(simVidId), "Selected Virtual VCR Simulator");
+    EXPECT(vhs.StartRecording(), "Started Virtual VCR MP4 recording");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    VhsStats st = vhs.GetStatsSnapshot();
+    EXPECT(st.isRunning && st.capturedFrames > 0, "Captured frames live from Virtual VCR");
+    EXPECT(st.peakDb[0] > -40.0f && st.peakDb[1] > -40.0f, "Captured live stereo audio VU levels");
+
+    PreviewImage pv;
+    uint64_t pVer = 0;
+    EXPECT(vhs.CopyLatestPreview(pv, pVer) && pv.width == 720 && pv.height == 480,
+           "VHS live preview produced 720x480 BGRA frame");
+
+    cfg.vhsBrightness = -25;
+    cfg.vhsContrast = -10;
+    cfg.vhsSaturation = -35;
+    vhs.ApplyLiveSettings();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    PreviewImage adjPv;
+    EXPECT(vhs.CopyLatestPreview(adjPv, pVer) && adjPv.width == 720 && adjPv.height == 480,
+           "Live VHS color adjustment produced adjusted preview frame");
+    vhs.ResetPictureAdjustments();
+    EXPECT(cfg.vhsBrightness == 0 && cfg.vhsContrast == 0 && cfg.vhsSaturation == 0,
+           "ResetPictureAdjustments restored neutral defaults");
+
+    vhs.StopRecording();
+    VhsStats finalSt = vhs.GetStatsSnapshot();
+    EXPECT(!finalSt.isRunning && !finalSt.activeOutputFile.empty() &&
+           GetFileAttributesW(finalSt.activeOutputFile.c_str()) != INVALID_FILE_ATTRIBUTES,
+           "VHS recording finalized cleanly on disk");
+
+    // 4. Test CaptureConfig VHS scene-split persistence & live Virtual VCR scene-change auto-split
+    {
+        std::wstring vhsCfgPath = dir + L"\\test_vhs_settings.ini";
+        CaptureConfig saveVhs;
+        saveVhs.vhsAutoSplitScenes = true;
+        saveVhs.vhsSceneSensitivity = 2;
+        saveVhs.vhsSceneMinSeconds = 15;
+        saveVhs.vhsColorRange = 1;
+        saveVhs.vhsBrightness = -15;
+        saveVhs.vhsContrast = -10;
+        saveVhs.vhsSaturation = -20;
+        EXPECT(saveVhs.Save(vhsCfgPath), "Saved CaptureConfig with VHS scene-split & picture settings");
+
+        CaptureConfig loadVhs;
+        EXPECT(loadVhs.Load(vhsCfgPath) &&
+               loadVhs.vhsAutoSplitScenes == true &&
+               loadVhs.vhsSceneSensitivity == 2 &&
+               loadVhs.vhsSceneMinSeconds == 15 &&
+               loadVhs.vhsColorRange == 1 &&
+               loadVhs.vhsBrightness == -15 &&
+               loadVhs.vhsContrast == -10 &&
+               loadVhs.vhsSaturation == -20,
+               "Round-tripped VHS scene-split & picture configuration fields");
+    }
+
+    {
+        CaptureConfig splitCfg;
+        splitCfg.outputFolder = dir;
+        splitCfg.vhsTapeName = L"Summer1997";
+        splitCfg.vhsManualDate = L"1997-07-04 10:00:00";
+        splitCfg.vhsOutputFormat = 0; // MP4
+        splitCfg.vhsVideoStandard = 1; // NTSC 720x480
+        splitCfg.vhsDeinterlace = true;
+        splitCfg.vhsOverscanMask = true;
+        splitCfg.vhsMonitorAudio = false;
+        splitCfg.vhsAutoSplitScenes = true;
+        splitCfg.vhsSceneSensitivity = 1; // Medium
+        splitCfg.vhsSceneMinSeconds = 2;  // Virtual VCR transitions scene at t=3.0s
+
+        VhsCaptureController splitVhs(splitCfg);
+        std::wstring simId;
+        for (const auto& d : splitVhs.VideoDevices()) if (d.isSimulator) simId = d.id;
+        EXPECT(!simId.empty() && splitVhs.SelectVideoDevice(simId), "Selected Virtual VCR for scene-split test");
+        EXPECT(splitVhs.StartRecording(), "Started Virtual VCR capture with auto-split enabled");
+
+        // Record ~4.3s so simulator crosses t=3.0s transition (sunset -> ocean) + 2 confirm frames
+        auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 4.3) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        splitVhs.StopRecording();
+
+        auto clips = splitVhs.CompletedSceneFiles();
+        EXPECT(clips.size() >= 2, "Auto-split created multiple MP4 scene clips across scene change");
+        if (clips.size() >= 2) {
+            uint64_t qt1 = 0, qt2 = 0;
+            bool ok1 = ReadMp4CreationTimeQuickTimeUtc(clips[0], qt1);
+            bool ok2 = ReadMp4CreationTimeQuickTimeUtc(clips[1], qt2);
+            DvDateTime dtBase = ParseManualDateString(L"1997-07-04 10:00:00");
+            uint64_t expectedBase = DvDateTimeToQuickTimeUtcSeconds(dtBase);
+            EXPECT(ok1 && ok2 && qt1 == expectedBase && qt2 > qt1,
+                   "Split MP4 clips contain chronologically offset 1997-07-04 timestamps");
+        }
+    }
+}
+
+static std::string SendLoopbackHttp(int port, const std::string& method, const std::string& path, const std::string& body) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        return {};
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<u_short>(port));
+
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        WSACleanup();
+        return {};
+    }
+
+    std::string req = method + " " + path + " HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Accept: application/json\r\n"
+        "Connection: close\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    send(s, req.data(), static_cast<int>(req.size()), 0);
+
+    std::string resp;
+    char buf[8192];
+    int n = 0;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    closesocket(s);
+    WSACleanup();
+    return resp;
+}
+
+void TestEmbeddedMcpServer() {
+    std::cout << "\n--- Test 7: Embedded MCP Server (Streamable HTTP, PNG Screenshot & Live Color Control) ---\n";
+
+    std::wstring dir = GetTempTestDir() + L"\\McpTest";
+    EnsureDirectoryExists(dir);
+
+    CaptureController dv;
+    dv.Config().outputFolder = dir;
+    dv.Config().vhsMonitorAudio = false;
+    dv.Config().vhsDeinterlace = true;
+    dv.Config().vhsOverscanMask = true;
+
+    VhsCaptureController vhs(dv.Config());
+    std::wstring simId;
+    for (const auto& d : vhs.VideoDevices()) if (d.isSimulator) simId = d.id;
+    EXPECT(!simId.empty() && vhs.SelectVideoDevice(simId), "Selected Virtual VCR for MCP test");
+    EXPECT(vhs.StartMonitor(), "Started Virtual VCR live preview for MCP test");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    constexpr int kTestPort = 47399;
+    McpServer mcp(dv, vhs, []() { return CaptureMode::VhsCapture; }, []() {});
+    EXPECT(mcp.Start(kTestPort) && mcp.IsRunning(), "Started embedded MCP server on 127.0.0.1:47399");
+
+    std::string health = SendLoopbackHttp(kTestPort, "GET", "/health", "");
+    EXPECT(health.find("200 OK") != std::string::npos && health.find("\"status\":\"ok\"") != std::string::npos,
+           "GET /health returned 200 OK");
+
+    std::string initResp = SendLoopbackHttp(kTestPort, "POST", "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}");
+    EXPECT(initResp.find("200 OK") != std::string::npos && initResp.find("\"minidv-transfer\"") != std::string::npos,
+           "MCP initialize returned Streamable HTTP serverInfo");
+
+    std::string listResp = SendLoopbackHttp(kTestPort, "POST", "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+    EXPECT(listResp.find("get_video_screenshot") != std::string::npos &&
+           listResp.find("adjust_vhs_picture") != std::string::npos &&
+           listResp.find("get_app_status") != std::string::npos &&
+           listResp.find("set_vhs_settings") != std::string::npos &&
+           listResp.find("list_vhs_devices") != std::string::npos,
+           "MCP tools/list exposes all 5 video & picture tools");
+
+    std::wstring pngPathW = dir + L"\\mcp_shot.png";
+    int pngLen = WideCharToMultiByte(CP_UTF8, 0, pngPathW.c_str(), static_cast<int>(pngPathW.size()), nullptr, 0, nullptr, nullptr);
+    std::string pngPathUtf8(pngLen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, pngPathW.c_str(), static_cast<int>(pngPathW.size()), &pngPathUtf8[0], pngLen, nullptr, nullptr);
+    std::string escPath;
+    for (char c : pngPathUtf8) {
+        if (c == '\\') escPath += "\\\\";
+        else escPath.push_back(c);
+    }
+
+    std::string shotResp = SendLoopbackHttp(kTestPort, "POST", "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_video_screenshot\",\"arguments\":{\"source\":\"vhs\",\"save_path\":\"" + escPath + "\"}}}");
+    EXPECT(shotResp.find("\"isError\":false") != std::string::npos &&
+           shotResp.find("\"mimeType\":\"image/png\"") != std::string::npos &&
+           shotResp.find("avgLuma") != std::string::npos,
+           "MCP get_video_screenshot returned PNG image and signal analytics");
+
+    {
+        std::ifstream pf(pngPathW, std::ios::binary);
+        uint8_t sig[8]{};
+        pf.read(reinterpret_cast<char*>(sig), 8);
+        EXPECT(sig[0] == 0x89 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G',
+               "MCP get_video_screenshot saved a valid PNG file on disk");
+    }
+
+    std::string adjResp = SendLoopbackHttp(kTestPort, "POST", "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"adjust_vhs_picture\",\"arguments\":{\"color_range\":\"limited\",\"brightness\":-25,\"contrast\":-10,\"saturation\":-30,\"hue\":10,\"save_config\":false}}}");
+    EXPECT(adjResp.find("\"isError\":false") != std::string::npos &&
+           dv.Config().vhsColorRange == 1 &&
+           dv.Config().vhsBrightness == -25 &&
+           dv.Config().vhsContrast == -10 &&
+           dv.Config().vhsSaturation == -30 &&
+           dv.Config().vhsHue == 10,
+           "MCP adjust_vhs_picture updated range, brightness, contrast, saturation, and hue live");
+
+    std::string rstResp = SendLoopbackHttp(kTestPort, "POST", "/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"adjust_vhs_picture\",\"arguments\":{\"reset\":true,\"save_config\":false}}}");
+    EXPECT(rstResp.find("\"isError\":false") != std::string::npos &&
+           dv.Config().vhsBrightness == 0 &&
+           dv.Config().vhsSaturation == 0 &&
+           dv.Config().vhsHue == 0,
+           "MCP adjust_vhs_picture reset=true restored neutral values");
+
+    mcp.Stop();
+    vhs.StopMonitor();
+    EXPECT(!mcp.IsRunning(), "Stopped embedded MCP server cleanly");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -375,6 +693,8 @@ int main() {
     TestCleanFilenameFormatting();
     TestEndToEndOneClickAndRecordToDv();
     TestGooglePhotosHelpers();
+    TestVhsCapturePipeline();
+    TestEmbeddedMcpServer();
 
     CoUninitialize();
 
